@@ -133,6 +133,10 @@ func (c *workflowReferenceContexts) eventContext(event *historypb.HistoryEvent) 
 	case enumspb.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED:
 		attrs := event.GetStartChildWorkflowExecutionInitiatedEventAttributes()
 		return c.otherWorkflowContext(attrs.GetNamespace(), attrs.GetWorkflowId())
+	case enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED:
+		// The server copies the header from the initiated event.
+		attrs := event.GetChildWorkflowExecutionStartedEventAttributes()
+		return c.otherWorkflowContext(attrs.GetNamespace(), attrs.GetWorkflowExecution().GetWorkflowId())
 	case enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED:
 		attrs := event.GetChildWorkflowExecutionCompletedEventAttributes()
 		return c.otherWorkflowContext(attrs.GetNamespace(), attrs.GetWorkflowExecution().GetWorkflowId())
@@ -380,11 +384,11 @@ func updateReferenceContexts(protocols *protocol.Registry) map[string]converter.
 		if !ok {
 			return
 		}
-		if propagated := up.initialRequest.GetPropagatedNexusSerializationContext(); propagated != nil {
+		if up.nexusContext != nil {
 			if contexts == nil {
 				contexts = map[string]converter.SerializationContext{}
 			}
-			contexts[instID] = nexusSerializationContextFromProto(propagated)
+			contexts[instID] = *up.nexusContext
 		}
 	})
 	return contexts

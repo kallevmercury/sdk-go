@@ -716,7 +716,7 @@ func (w *workflowExecutionContextImpl) clearState() {
 	eventHandler := w.getEventHandler()
 	if eventHandler != nil {
 		// Set isReplay to true to prevent user code in defer guarded by !isReplaying() from running
-		eventHandler.isReplay = true
+		eventHandler.isReplay.Store(true)
 		eventHandler.Close()
 		w.eventHandler = nil
 	}
@@ -1221,6 +1221,8 @@ ProcessEvents:
 		}
 		// Reset the mutable side effect markers recorded
 		eventHandler.mutableSideEffectsRecorded = nil
+		// An unconsumed logical Version marker position can overlap the next task.
+		clear(eventHandler.commandsHelper.versionMarkerLookup)
 		// Markers are from the events that are produced from the current workflow task.
 		for _, m := range markers {
 			if m.GetMarkerRecordedEventAttributes().GetMarkerName() != localActivityMarkerName {
@@ -1310,6 +1312,8 @@ ProcessEvents:
 			}
 		}
 		if isReplay {
+			// Command events produced by this task are in the next history batch.
+			eventHandler.commandsHelper.finalizeNexusElisions(true, reorderedHistory.next)
 			eventCommands := eventHandler.commandsHelper.getCommands(true)
 			if !skipReplayCheck {
 				replayCommands = append(replayCommands, eventCommands...)
@@ -1402,6 +1406,12 @@ func (w *workflowExecutionContextImpl) applyWorkflowPanicPolicy(workflowTask *wo
 
 		switch w.wth.workflowPanicPolicy {
 		case FailWorkflow:
+			if p, ok := workflowError.(*workflowPanicError); ok && p.deadlock && task.Query != nil {
+				// The deadlock detection timer has elapsed, meaning we have a runaway goroutine
+				// that might still be changing stuff. We can't run the query without races, and
+				// a standalone query can't fail the workflow, so we fail the query here.
+				return nil, workflowError
+			}
 			// complete workflow with custom error will fail the workflow
 			w.getEventHandler().Complete(nil, NewApplicationError(
 				"Workflow failed on panic due to FailWorkflow workflow panic policy",
@@ -1504,6 +1514,18 @@ func (w *workflowExecutionContextImpl) CompleteWorkflowTask(workflowTask *workfl
 	if w.currentWorkflowTask == nil {
 		return nil
 	}
+
+	// If we're failing because of TMPRL1101, then the workflow goroutine might
+	// still be writing to the command queue (without synchronization!).
+	// In that case we should skip reading its commands, messages, etc
+	// and send only the failure.
+	var panicErr *workflowPanicError
+	if errors.As(w.err, &panicErr) && panicErr.deadlock {
+		request := w.wth.completeWorkflow(nil, w.currentWorkflowTask, w, nil, nil, false)
+		w.clearCurrentTask()
+		return &request
+	}
+
 	eventHandler := w.getEventHandler()
 
 	// w.laTunnel could be nil for worker.ReplayHistory() because there is no worker started, in that case we don't
@@ -1939,6 +1961,20 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 	messages []*protocolpb.Message,
 	forceNewWorkflowTask bool,
 ) workflowTaskCompletion {
+	// processQuery answers a query attached to this workflow task (task.Queries) by running
+	// the workflow's handler for it.
+	// If the workflow goroutine didn't finish within the deadlock detection timeout (TMPRL1101)
+	// then eventHandler is nil so we fail the query instead.
+	var processQuery func(*querypb.WorkflowQuery) (*commonpb.Payloads, error)
+	if eventHandler == nil {
+		processQuery = func(*querypb.WorkflowQuery) (*commonpb.Payloads, error) {
+			return nil, workflowContext.err
+		}
+	} else {
+		processQuery = func(query *querypb.WorkflowQuery) (*commonpb.Payloads, error) {
+			return eventHandler.ProcessQuery(query.GetQueryType(), query.QueryArgs, query.Header)
+		}
+	}
 	// for query task
 	if task.Query != nil {
 		queryCompletedRequest := &workflowservice.RespondQueryTaskCompletedRequest{
@@ -2023,7 +2059,7 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 			metricCounterToIncrement = metrics.WorkflowFailedCounter
 		}
 		closeCommand = createNewCommand(enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION)
-		wfInfo := eventHandler.workflowInfo
+		wfInfo := workflowContext.workflowInfo
 		serializationContext := serializationContextFor(converter.WorkflowSerializationContext{
 			Namespace:  wfInfo.Namespace,
 			WorkflowID: wfInfo.WorkflowExecution.ID,
@@ -2051,7 +2087,7 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 	if len(task.Queries) != 0 {
 		queryResults = make(map[string]*querypb.WorkflowQueryResult)
 		for queryID, query := range task.Queries {
-			result, err := eventHandler.ProcessQuery(query.GetQueryType(), query.QueryArgs, query.Header)
+			result, err := processQuery(query)
 			if err != nil {
 				queryResults[queryID] = &querypb.WorkflowQueryResult{
 					ResultType:   enumspb.QUERY_RESULT_TYPE_FAILED,
@@ -2066,14 +2102,6 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 		}
 	}
 
-	nonfirstLAAttempts := eventHandler.GatherLAAttemptsThisWFT()
-
-	sdkFlags := eventHandler.sdkFlags.gatherNewSDKFlags()
-	langUsedFlags := make([]uint32, 0, len(sdkFlags))
-	for _, flag := range sdkFlags {
-		langUsedFlags = append(langUsedFlags, uint32(flag))
-	}
-
 	seriesName := ""
 	if (wth.workerDeploymentVersion != WorkerDeploymentVersion{}) {
 		seriesName = wth.workerDeploymentVersion.DeploymentName
@@ -2086,16 +2114,10 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 		ReturnNewWorkflowTask:      true,
 		ForceCreateNewWorkflowTask: forceNewWorkflowTask,
 		//lint:ignore SA1019 support servers without build-ID versioning
-		BinaryChecksum:   wth.workerBuildID,
-		QueryResults:     queryResults,
-		Namespace:        wth.namespace,
-		ResourceId:       getWorkflowResourceId(task.WorkflowExecution.GetWorkflowId()),
-		MeteringMetadata: &commonpb.MeteringMetadata{NonfirstLocalActivityExecutionAttempts: nonfirstLAAttempts},
-		SdkMetadata: &sdk.WorkflowTaskCompletedMetadata{
-			LangUsedFlags: langUsedFlags,
-			SdkName:       eventHandler.getNewSdkNameAndReset(),
-			SdkVersion:    eventHandler.getNewSdkVersionAndReset(),
-		},
+		BinaryChecksum: wth.workerBuildID,
+		QueryResults:   queryResults,
+		Namespace:      wth.namespace,
+		ResourceId:     getWorkflowResourceId(task.WorkflowExecution.GetWorkflowId()),
 		//lint:ignore SA1019 preserve deprecated build-ID versioning behavior
 		WorkerVersionStamp: &commonpb.WorkerVersionStamp{
 			BuildId:       wth.workerBuildID,
@@ -2115,6 +2137,19 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 		),
 		WorkerControlTaskQueue: wth.namespaceWorker.controlTaskQueue(),
 	}
+	if eventHandler != nil {
+		builtRequest.MeteringMetadata = &commonpb.MeteringMetadata{NonfirstLocalActivityExecutionAttempts: eventHandler.GatherLAAttemptsThisWFT()}
+		sdkFlags := eventHandler.sdkFlags.gatherNewSDKFlags()
+		langUsedFlags := make([]uint32, 0, len(sdkFlags))
+		for _, flag := range sdkFlags {
+			langUsedFlags = append(langUsedFlags, uint32(flag))
+		}
+		builtRequest.SdkMetadata = &sdk.WorkflowTaskCompletedMetadata{
+			LangUsedFlags: langUsedFlags,
+			SdkName:       eventHandler.getNewSdkNameAndReset(),
+			SdkVersion:    eventHandler.getNewSdkVersionAndReset(),
+		}
+	}
 	if wth.capabilities != nil && wth.capabilities.BuildIdBasedVersioning {
 		//lint:ignore SA1019 ignore deprecated versioning APIs
 		builtRequest.BinaryChecksum = ""
@@ -2130,7 +2165,7 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 
 	// Return request and a function that will update certain metrics
 	metricsHandler := wth.metricsHandler.WithTags(metrics.WorkflowTags(
-		eventHandler.workflowEnvironmentImpl.workflowInfo.WorkflowType.Name))
+		workflowContext.workflowInfo.WorkflowType.Name))
 	return workflowTaskCompletion{
 		rawRequest: builtRequest,
 		applyCompletionMetrics: func() {
@@ -2652,7 +2687,11 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 		if outboundBase == nil {
 			outboundBase = context.Background()
 		}
-		outboundCtx := extstore.WithStorageTarget(outboundBase, storageTarget)
+		completionTarget := storageTarget
+		if propagated := t.GetPropagatedNexusSerializationContext(); propagated != nil {
+			completionTarget = nexusStorageTarget(nexusSerializationContextFromProto(propagated))
+		}
+		outboundCtx := extstore.WithStorageTarget(outboundBase, completionTarget)
 		outboundCtx = withReferenceSerializationContext(outboundCtx, serializationContext)
 		if err := visitProtoPayloads(outboundCtx, ath.outboundPayloadVisitor, msg, ath.storageParams.MaxOperationsPerMessage()); err != nil {
 			return activityTaskResult{
